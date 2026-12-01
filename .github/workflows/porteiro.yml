@@ -1,0 +1,78 @@
+name: Porteiro do Claude
+
+# Olha o cronograma de graça e só chama a rotina do Claude quando há pedido.
+# Detalhes e configuração: publicador/PORTEIRO.md
+
+on:
+  push:
+    branches: [main]
+    paths: ["cronograma/cronograma.json"]
+  schedule:
+    # Rede de segurança: 10h e 18h de Brasília, só acorda o Claude se um pedido ficou parado.
+    - cron: "0 13,21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # O painel pode salvar vários pedidos em seguida: a última execução vence e só ela chama o Claude.
+  group: porteiro
+  cancel-in-progress: true
+
+jobs:
+  porteiro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Esperar o painel terminar de salvar
+        if: github.event_name == 'push'
+        run: sleep 120
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: |
+            cronograma
+            publicador
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ver se há pedido
+        id: porteiro
+        env:
+          EVENTO: ${{ github.event_name }}
+        run: python publicador/porteiro.py | tee -a "$GITHUB_OUTPUT"
+
+      - name: Acordar o Claude
+        if: steps.porteiro.outputs.acordar == '1'
+        env:
+          ROTINA_URL: ${{ secrets.CLAUDE_ROTINA_URL }}
+          ROTINA_TOKEN: ${{ secrets.CLAUDE_ROTINA_TOKEN }}
+          IDS: ${{ steps.porteiro.outputs.ids }}
+        run: |
+          if [ -z "$ROTINA_URL" ] || [ -z "$ROTINA_TOKEN" ]; then
+            echo "::warning title=Porteiro::Há pedido ($IDS), mas faltam os segredos CLAUDE_ROTINA_URL e CLAUDE_ROTINA_TOKEN. Veja publicador/PORTEIRO.md."
+            exit 1
+          fi
+          corpo=$(python3 -c 'import json,os; print(json.dumps({"text": "Pedidos no cronograma: " + os.environ["IDS"]}))')
+          codigo=$(curl -sS -o resposta.txt -w '%{http_code}' -X POST "$ROTINA_URL" \
+            -H "Authorization: Bearer $ROTINA_TOKEN" \
+            -H "anthropic-beta: experimental-cc-routine-2026-04-01" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "Content-Type: application/json" \
+            -d "$corpo")
+          echo "Resposta: $codigo"
+          if [ "$codigo" -ge 300 ]; then
+            head -c 500 resposta.txt; echo
+            echo "::error title=Porteiro::A rotina do Claude não aceitou o chamado (HTTP $codigo)."
+            exit 1
+          fi
+          echo "::notice title=Porteiro::Claude acordado para os pedidos $IDS."
+
+      - name: Nada a fazer
+        if: steps.porteiro.outputs.acordar != '1'
+        run: echo "Sem pedido novo. O Claude não foi chamado (custo zero)."
